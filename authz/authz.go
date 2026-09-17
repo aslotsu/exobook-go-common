@@ -19,6 +19,7 @@ var errInvalidBearerToken = errors.New("invalid bearer token")
 
 type jwtHeader struct {
 	Alg string `json:"alg"`
+	Kid string `json:"kid"`
 }
 
 type jwtClaims struct {
@@ -84,8 +85,20 @@ func configuredJWTSecret() string {
 	return ""
 }
 
+// bearerValidationConfigured reports whether this process can verify a bearer
+// token at all — by shared secret (HS256), by published keys (ES256), or both.
+//
+// It gates two things that must move together: whether tokens are verified, and
+// whether the forwarded identity header is trusted. Keeping them on one
+// predicate is what stops a deployment that verifies nothing *and* trusts
+// nothing (locking everyone out) or verifies nothing *and* trusts everything
+// (the header spoof).
+func bearerValidationConfigured() bool {
+	return configuredJWTSecret() != "" || jwksEndpoint() != ""
+}
+
 func BearerTokenValidationEnabled() bool {
-	return configuredJWTSecret() != ""
+	return bearerValidationConfigured()
 }
 
 func trustForwardedIdentityHeader() bool {
@@ -100,7 +113,9 @@ func trustForwardedIdentityHeader() bool {
 		}
 	}
 
-	return configuredJWTSecret() == ""
+	// Default: trust the header only while nothing can verify a token. Once
+	// verification is configured the header is no longer a credential.
+	return !bearerValidationConfigured()
 }
 
 func TrustForwardedIdentityHeader() bool {
@@ -138,6 +153,18 @@ func parseUnixTimestamp(value json.Number) (int64, bool, error) {
 	return int64(floatValue), true, nil
 }
 
+// validateBearerToken verifies a token's signature and claims and returns its
+// subject.
+//
+// Two algorithms are accepted, and which one applies is decided by the token
+// header, never by the caller: HS256 against the configured shared secret, and
+// ES256 against the project's published JWKS. Supabase signs user access tokens
+// with ES256 and only its legacy API keys with HS256, so HS256-only
+// verification rejects every real user token.
+//
+// `alg: none` and every other value are rejected by falling through to the
+// default branch — the classic JWT forgery is a token that names an algorithm
+// the verifier treats as "skip the signature".
 func validateBearerToken(token, secret string) (string, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -154,10 +181,6 @@ func validateBearerToken(token, secret string) (string, error) {
 		return "", errInvalidBearerToken
 	}
 
-	if !strings.EqualFold(strings.TrimSpace(header.Alg), "HS256") {
-		return "", errInvalidBearerToken
-	}
-
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
 		return "", errInvalidBearerToken
@@ -168,9 +191,23 @@ func validateBearerToken(token, secret string) (string, error) {
 		return "", errInvalidBearerToken
 	}
 
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(parts[0] + "." + parts[1]))
-	if !hmac.Equal(signature, mac.Sum(nil)) {
+	signingInput := []byte(parts[0] + "." + parts[1])
+
+	switch strings.ToUpper(strings.TrimSpace(header.Alg)) {
+	case "HS256":
+		if secret == "" {
+			return "", errInvalidBearerToken
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(signingInput)
+		if !hmac.Equal(signature, mac.Sum(nil)) {
+			return "", errInvalidBearerToken
+		}
+	case "ES256":
+		if !verifyES256(signingInput, signature, strings.TrimSpace(header.Kid)) {
+			return "", errInvalidBearerToken
+		}
+	default:
 		return "", errInvalidBearerToken
 	}
 
@@ -204,9 +241,13 @@ func validateBearerToken(token, secret string) (string, error) {
 }
 
 func authenticatedUserID(c *gin.Context) (string, error) {
-	if secret := configuredJWTSecret(); secret != "" {
+	// A presented token is always the identity when verification is configured:
+	// no silent fallback to the header if it fails to verify, or an attacker
+	// could downgrade by sending a deliberately bad token alongside a spoofed
+	// header.
+	if bearerValidationConfigured() {
 		if token := bearerToken(c); token != "" {
-			return validateBearerToken(token, secret)
+			return validateBearerToken(token, configuredJWTSecret())
 		}
 	}
 
