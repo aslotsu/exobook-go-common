@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"log"
 	"net/http"
 	"strconv"
 
@@ -70,11 +71,17 @@ func RespondForbidden(c *gin.Context, message string) {
 	RespondError(c, http.StatusForbidden, message)
 }
 
+// RespondInternalError logs message server-side and responds with a generic
+// 500. The message often carries err.Error() from a database or SDK call, so it
+// must never reach the client.
 func RespondInternalError(c *gin.Context, message string) {
-	if message == "" {
-		message = "Internal server error"
+	if c.Request != nil {
+		log.Printf("internal error: method=%s path=%s request_id=%q: %s",
+			c.Request.Method, c.Request.URL.Path, c.GetHeader("X-Request-ID"), message)
+	} else {
+		log.Printf("internal error: %s", message)
 	}
-	RespondError(c, http.StatusInternalServerError, message)
+	RespondError(c, http.StatusInternalServerError, "internal server error")
 }
 
 func RespondPaginated(c *gin.Context, data interface{}, page, limit int, hasMore bool, nextCursor string) {
