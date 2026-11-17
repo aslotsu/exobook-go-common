@@ -90,6 +90,12 @@ func AuthRequired() bool {
 		return true
 	}
 
+	// Services switch gin to release mode in code (gin.SetMode) from their own
+	// flags, which never sets GIN_MODE. Treat that as production too.
+	if gin.Mode() == gin.ReleaseMode {
+		return true
+	}
+
 	return strings.EqualFold(os.Getenv("APP_ENV"), "production") || strings.EqualFold(os.Getenv("ENV"), "production")
 }
 

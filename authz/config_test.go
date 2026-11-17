@@ -168,3 +168,16 @@ func TestIssuerOverride(t *testing.T) {
 		t.Fatalf("expected AUTH_JWT_ISSUER to be honoured, got %v", err)
 	}
 }
+
+func TestAuthRequiredWhenGinSwitchedToReleaseInCode(t *testing.T) {
+	previous := gin.Mode()
+	gin.SetMode(gin.ReleaseMode)
+	t.Cleanup(func() { gin.SetMode(previous) })
+
+	if !AuthRequired() {
+		t.Fatal("gin release mode set in code should require auth")
+	}
+	if err := ValidateConfig(); err == nil {
+		t.Fatal("release mode without a verifier should fail validation")
+	}
+}
