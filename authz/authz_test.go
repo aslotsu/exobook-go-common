@@ -49,8 +49,10 @@ func TestRequireCurrentUserMatchRejectsInvalidBearerToken(t *testing.T) {
 	}
 }
 
-func TestRequireCurrentUserMatchAllowsTrustedForwardedHeader(t *testing.T) {
-	t.Setenv("AUTH_REQUIRED", "true")
+// Local development (auth not required, no verifier) still trusts the header so
+// services can run without a gateway.
+func TestRequireCurrentUserMatchAllowsForwardedHeaderInDevelopment(t *testing.T) {
+	t.Setenv("AUTH_REQUIRED", "false")
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -58,7 +60,7 @@ func TestRequireCurrentUserMatchAllowsTrustedForwardedHeader(t *testing.T) {
 	c.Request.Header.Set("X-Authenticated-User-ID", "user-1")
 
 	if !RequireCurrentUserMatch(c, "user-1") {
-		t.Fatalf("expected auth check to allow a trusted forwarded header")
+		t.Fatalf("expected auth check to allow the forwarded header in development")
 	}
 }
 
@@ -102,7 +104,7 @@ func TestAuthRequiredDefaultsToTrueInProduction(t *testing.T) {
 
 func signedToken(secret, subject string, expiresAt int64) string {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
-	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q,"exp":%d}`, subject, expiresAt)))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q,"exp":%d,"aud":"authenticated"}`, subject, expiresAt)))
 	unsigned := header + "." + payload
 
 	mac := hmac.New(sha256.New, []byte(secret))

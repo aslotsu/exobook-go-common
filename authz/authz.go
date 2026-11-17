@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strconv"
@@ -23,9 +24,53 @@ type jwtHeader struct {
 }
 
 type jwtClaims struct {
-	Subject   string      `json:"sub"`
-	ExpiresAt json.Number `json:"exp,omitempty"`
-	NotBefore json.Number `json:"nbf,omitempty"`
+	Subject   string          `json:"sub"`
+	ExpiresAt json.Number     `json:"exp,omitempty"`
+	NotBefore json.Number     `json:"nbf,omitempty"`
+	Audience  json.RawMessage `json:"aud,omitempty"` // a string or an array of strings
+	Issuer    string          `json:"iss,omitempty"`
+	Role      string          `json:"role,omitempty"`
+}
+
+// expectedAudience is the audience a user access token must carry. Supabase
+// mints user tokens with aud "authenticated".
+func expectedAudience() string {
+	if value := strings.TrimSpace(os.Getenv("AUTH_JWT_AUDIENCE")); value != "" {
+		return value
+	}
+	return "authenticated"
+}
+
+// expectedIssuer is the issuer a token must carry, or "" when the issuer is not
+// checked. AUTH_JWT_ISSUER wins; otherwise it is derived from SUPABASE_URL.
+func expectedIssuer() string {
+	if value := strings.TrimSpace(os.Getenv("AUTH_JWT_ISSUER")); value != "" {
+		return value
+	}
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("SUPABASE_URL")), "/"); base != "" {
+		return base + "/auth/v1"
+	}
+	return ""
+}
+
+// audienceMatches accepts aud as either a single string or an array of strings.
+func audienceMatches(raw json.RawMessage, want string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		return single == want
+	}
+	var many []string
+	if err := json.Unmarshal(raw, &many); err == nil {
+		for _, aud := range many {
+			if aud == want {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // AuthRequired reports whether authenticated identity must be supplied.
@@ -102,6 +147,13 @@ func BearerTokenValidationEnabled() bool {
 }
 
 func trustForwardedIdentityHeader() bool {
+	// When auth is required (production-like environments) a forwarded header is
+	// never a credential, whatever the env says. ValidateConfig refuses to start
+	// such a process at all; this is the defence in depth behind it.
+	if AuthRequired() {
+		return false
+	}
+
 	for _, key := range []string{"AUTH_TRUST_USER_HEADER", "AUTH_TRUST_IDENTITY_HEADER"} {
 		if raw, ok := os.LookupEnv(key); ok {
 			switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -116,6 +168,48 @@ func trustForwardedIdentityHeader() bool {
 	// Default: trust the header only while nothing can verify a token. Once
 	// verification is configured the header is no longer a credential.
 	return !bearerValidationConfigured()
+}
+
+// explicitHeaderTrustRequested reports whether the env asks to trust the
+// forwarded identity header, independent of AuthRequired.
+func explicitHeaderTrustRequested() bool {
+	for _, key := range []string{"AUTH_TRUST_USER_HEADER", "AUTH_TRUST_IDENTITY_HEADER"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "1", "true", "yes", "on":
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateConfig returns an error when the process would accept spoofable
+// identity in an environment that requires auth. Call it from main() and exit
+// on error.
+func ValidateConfig() error {
+	if !AuthRequired() {
+		return nil
+	}
+	if !bearerValidationConfigured() {
+		return errors.New("authz: auth is required but no token verifier is configured; set SUPABASE_URL (ES256/JWKS) or AUTH_JWKS_URL, and/or SUPABASE_JWT_SECRET (HS256)")
+	}
+	if explicitHeaderTrustRequested() {
+		return errors.New("authz: AUTH_TRUST_USER_HEADER/AUTH_TRUST_IDENTITY_HEADER must not be true when auth is required")
+	}
+	return nil
+}
+
+// ConfigSummary describes the auth mode for a startup log line. It contains
+// booleans only, never secret values.
+func ConfigSummary() string {
+	return fmt.Sprintf(
+		"auth_required=%t bearer_tokens=%t jwks=%t hs256=%t issuer_check=%t trust_forwarded_headers=%t",
+		AuthRequired(),
+		bearerValidationConfigured(),
+		jwksEndpoint() != "",
+		configuredJWTSecret() != "",
+		expectedIssuer() != "",
+		trustForwardedIdentityHeader(),
+	)
 }
 
 func TrustForwardedIdentityHeader() bool {
@@ -225,15 +319,24 @@ func validateBearerToken(token, secret string) (string, error) {
 
 	now := time.Now().Unix()
 
-	if expiresAt, ok, err := parseUnixTimestamp(claims.ExpiresAt); err != nil {
+	// exp is mandatory: a token without one would be valid forever.
+	if expiresAt, ok, err := parseUnixTimestamp(claims.ExpiresAt); err != nil || !ok {
 		return "", errInvalidBearerToken
-	} else if ok && now >= expiresAt {
+	} else if now >= expiresAt {
 		return "", errInvalidBearerToken
 	}
 
 	if notBefore, ok, err := parseUnixTimestamp(claims.NotBefore); err != nil {
 		return "", errInvalidBearerToken
 	} else if ok && now < notBefore {
+		return "", errInvalidBearerToken
+	}
+
+	if !audienceMatches(claims.Audience, expectedAudience()) {
+		return "", errInvalidBearerToken
+	}
+
+	if issuer := expectedIssuer(); issuer != "" && strings.TrimRight(claims.Issuer, "/") != strings.TrimRight(issuer, "/") {
 		return "", errInvalidBearerToken
 	}
 

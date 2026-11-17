@@ -59,7 +59,7 @@ func signES256(t *testing.T, key *ecdsa.PrivateKey, kid, subject string, exp int
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
 	header := enc(map[string]string{"alg": "ES256", "typ": "JWT", "kid": kid})
-	payload := enc(map[string]any{"sub": subject, "exp": exp})
+	payload := enc(map[string]any{"sub": subject, "exp": exp, "aud": "authenticated"})
 	signingInput := header + "." + payload
 
 	digest := sha256.Sum256([]byte(signingInput))
@@ -181,7 +181,7 @@ func TestHS256StillVerifiesAlongsideES256(t *testing.T) {
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
 	header := enc(map[string]string{"alg": "HS256", "typ": "JWT"})
-	payload := enc(map[string]any{"sub": "hs-user", "exp": time.Now().Add(time.Hour).Unix()})
+	payload := enc(map[string]any{"sub": "hs-user", "exp": time.Now().Add(time.Hour).Unix(), "aud": "authenticated"})
 	mac := hmacSHA256(secret, header+"."+payload)
 	token := header + "." + payload + "." + base64.RawURLEncoding.EncodeToString(mac)
 
